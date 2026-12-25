@@ -1,0 +1,274 @@
+package cbor
+
+import octets
+import std.format
+import vec
+
+// The head of a value: its major type, what follows in the first byte and
+// its argument.
+struct head {
+    major u64
+    low u64
+    argument u64
+
+    // Reports whether the length is told by a break at the end.
+    fn open(self) bool {
+        self.low == 31
+    }
+}
+
+struct reader {
+    document Document
+    at usize
+    depth i32
+    wrong String
+
+    fn fail(&self, reason String) void {
+        if self.wrong == "" {
+            self.wrong = "byte " + format.Usize(self.at) + ": " + reason
+        }
+    }
+
+    fn ok(self) bool {
+        self.wrong == ""
+    }
+
+    fn left(self) usize {
+        self.document.data.Len() - self.at
+    }
+
+    fn head(&self) head {
+        var out = head { major = 0 low = 0 argument = 0 }
+        if self.left() == 0 {
+            self.fail("data ends too early")
+            return out
+        }
+        const first = self.document.data.At(self.at)
+        out.major = first >> 5
+        out.low = first & 31
+        out.argument = out.low
+        if out.low < 24 {
+            self.at += 1
+            return out
+        }
+        if out.low > 27 {
+            if out.low < 31 || !canBeOpen(out.major) {
+                self.fail("no value starts with this byte")
+            }
+            self.at += 1
+            return out
+        }
+        var size usize = 1
+        size = size << usize.From(out.low - 24)
+        if self.left() <= size {
+            self.fail("data ends too early")
+            return out
+        }
+        out.argument = self.document.data.Big(self.at + 1, size)
+        self.at += 1 + size
+        out
+    }
+
+    // Goes over the byte that ends what has no length.
+    fn atBreak(&self) bool {
+        if self.left() == 0 {
+            self.fail("data ends too early")
+            return true
+        }
+        if self.document.data.At(self.at) != 255 return false
+        self.at += 1
+        true
+    }
+
+    fn add(&self, kind Kind, start usize, number u64) usize {
+        const index = self.document.items.Len()
+        self.document.items.Push(item {
+            kind = kind
+            start = start
+            end = self.at
+            number = number
+            negative = false
+            inner = vec.NewWords()
+        })
+        index
+    }
+
+    // Reads a value and returns its place among all.
+    fn value(&self) usize {
+        const start = self.at
+        const head = self.head()
+        if !self.ok() return 0
+        self.depth += 1
+        if self.depth > 200 {
+            self.fail("values nest too deeply")
+            return 0
+        }
+        const index = self.valueOf(head, start)
+        self.depth -= 1
+        const end = self.at
+        discard self.document.items.Edit(
+            index,
+            fn(&item item) void capture(end) {
+                item.end = end
+            }
+        )
+        index
+    }
+
+    fn valueOf(&self, head head, start usize) usize {
+        if head.major < 2 {
+            const index = self.add(.Integer, start, head.argument)
+            const negative = head.major == 1
+            discard self.document.items.Edit(
+                index,
+                fn(&item item) void capture(negative) {
+                    item.negative = negative
+                }
+            )
+            return index
+        }
+        if head.major < 4 return self.string(head, start)
+        if head.major < 6 return self.collection(head, start)
+        if head.major == 6 {
+            const index = self.add(.Tag, start, head.argument)
+            self.put(index, self.value())
+            return index
+        }
+        self.simple(head, start)
+    }
+
+    fn put(&self, index usize, value usize) void {
+        discard self.document.items.Edit(
+            index,
+            fn(&item item) void capture(value) {
+                item.inner.Push(u64.From(value))
+            }
+        )
+    }
+
+    fn simple(&self, head head, start usize) usize {
+        const number = head.argument
+        if head.low == 25 {
+            return self.add(.Float, start, widened(number, 5, 10))
+        }
+        if head.low == 26 {
+            return self.add(.Float, start, widened(number, 8, 23))
+        }
+        if head.low == 27 return self.add(.Float, start, number)
+        if head.low == 24 && number < 32 {
+            self.fail("simple value is written too long")
+        }
+        self.add(simpleKind(number), start, number)
+    }
+
+    fn string(&self, head head, start usize) usize {
+        const kind Kind = .Bytes if head.major == 2 else .Text
+        const index = self.add(kind, start, 0)
+        if !head.open() {
+            self.chunk(index, head)
+            return index
+        }
+        while self.ok() && !self.atBreak() {
+            const inner = self.head()
+            if inner.major != head.major || inner.open() {
+                self.fail("part is of another type")
+            }
+            self.chunk(index, inner)
+        }
+        index
+    }
+
+    // Takes the bytes after a head as a part of a value.
+    fn chunk(&self, index usize, head head) void {
+        if !self.ok() return
+        if head.argument > u64.From(self.left()) {
+            self.fail("data ends too early")
+            return
+        }
+        const end = self.at + usize.From(head.argument)
+        if head.major == 3 {
+            const part = self.document.data.Part(self.at, end)
+            if part.Text().IsNone() {
+                self.fail("text is not UTF-8")
+            }
+        }
+        self.put(index, self.at)
+        self.put(index, end)
+        self.at = end
+    }
+
+    fn collection(&self, head head, start usize) usize {
+        const map = head.major == 5
+        const kind Kind = .Map if map else .List
+        const index = self.add(kind, start, 0)
+        var left = head.argument
+        while self.ok() {
+            if head.open() {
+                if self.atBreak() return index
+            } else {
+                if left == 0 return index
+                left -= 1
+            }
+            const first = self.value()
+            self.put(index, first)
+            if map && self.ok() {
+                const second = self.value()
+                self.put(index, second)
+                self.name(index, first, second)
+            }
+        }
+        index
+    }
+
+    fn name(&self, map usize, key usize, value usize) void {
+        if !self.ok() return
+        const name = nameOf(map, self.document.keyName(Node { index = key }))
+        if self.document.names.Set($name, value).IsSome() {
+            self.fail("a key is there twice")
+        }
+    }
+}
+
+fn canBeOpen(major u64) bool {
+    major > 1 && major < 6
+}
+
+fn simpleKind(number u64) Kind {
+    if number == 20 || number == 21 return .Bool
+    if number == 22 return .Null
+    if number == 23 return .Undefined
+    .Simple
+}
+
+// Reads the value that some bytes start with. `Size` tells where the rest
+// starts.
+fn ParseFirst(data octets.Octets) Result<Document, String> {
+    var work = reader {
+        document = Document {
+            data = data.Copy()
+            items = vec.New<item>()
+            names = vec.NewMap<usize>()
+        }
+        at = 0
+        depth = 0
+        wrong = ""
+    }
+    discard work.value()
+    const reader { document wrong at depth } = work
+    if wrong != "" return .Err(wrong)
+    .Ok(document)
+}
+
+// Reads bytes that hold one value. An error tells at which byte it is. A key
+// that is there twice in a map is an error too.
+fn Parse(data octets.Octets) Result<Document, String> {
+    const document = ParseFirst(data) else reason {
+        return .Err(reason)
+    }
+    if document.Size() < data.Len() {
+        return .Err(
+            "byte " + format.Usize(document.Size()) + ": there is more data"
+        )
+    }
+    .Ok(document)
+}

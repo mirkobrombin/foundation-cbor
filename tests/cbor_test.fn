@@ -1,0 +1,181 @@
+package cbor
+
+import octets
+import std.fs
+import std.text
+
+fn hex(value String) octets.Octets {
+    const out = octets.FromHex(value) else {
+        panic("not hexadecimal: " + value)
+    }
+    out
+}
+
+fn read(value String) Document {
+    const document = Parse(hex(value)) else reason {
+        panic(value + ": " + reason)
+    }
+    document
+}
+
+test "values have the deterministic form that others give them" {
+    const all = fs.ReadTextSync("testdata/values.txt", 16777216) else {
+        panic("cannot read the values")
+    }
+    var rest = octets.FromText(all)
+    var at usize = 0
+    var seen = 0
+    while at < rest.Len() {
+        const gap = rest.Find(32, at) else {
+            panic("no blank")
+        }
+        const end = rest.Find(10, gap) else {
+            panic("no line end")
+        }
+        const given = rest.Part(at, gap).Text() else {
+            panic("text")
+        }
+        const want = rest.Part(gap + 1, end).Text() else {
+            panic("text")
+        }
+        const document = read(given)
+        const got = document.Canonical().Hex()
+        if got != want {
+            panic(given + " gave " + got + ", not " + want)
+        }
+        expect(document.Raw(document.Root()).Hex() == given)
+        seen += 1
+        at = end + 1
+    }
+    expect(seen > 1300)
+}
+
+test "what is not well-formed is refused" {
+    // The examples of appendix F of RFC 8949.
+    const wrong = [
+        "18", "19", "1a", "1b", "1901", "1a0102", "1b01020304050607", "38",
+        "58", "78", "98", "9a01ff00", "b8", "d8", "f8", "f900", "fa0000",
+        "fb000000", "41", "61", "5affffffff00", "5bffffffffffffffff010203",
+        "7affffffff00", "7b7fffffffffffffff010203", "81",
+        "818181818181818181", "8200", "a1", "a20102", "a100", "a2000000",
+        "c0", "5f4100", "7f6100", "9f", "9f0102", "bf", "bf01020102", "819f",
+        "9f8000", "9f9f9f9f9fffffffff", "9f819f819f9fffffff", "1c", "1d",
+        "1e", "3c", "3d", "3e", "5c", "5d", "5e", "7c", "7d", "7e", "9c",
+        "9d", "9e", "bc", "bd", "be", "dc", "dd", "de", "fc", "fd", "fe",
+        "f800", "f801", "f818", "f81f", "5f00ff", "5f21ff", "5f6100ff",
+        "5f80ff", "5fa0ff", "5fc000ff", "5fe0ff", "7f4100ff",
+        "5f5f4100ffff", "7f7f6100ffff", "ff", "81ff", "8200ff", "a1ff",
+        "a1ff00", "a100ff", "a20000ff", "9f81ff", "9f829f819f9fffffffff",
+        "bf00ff", "bf000000ff", "1f", "3f", "df", "",
+        // Not UTF-8, a second value, and keys that are there twice.
+        "61ff", "7f61c361a9ff", "0000", "a201020103", "a20102180103",
+        "a2616101616102"
+    ]
+    for value in wrong {
+        match Parse(hex(value)) {
+            Ok(document): panic("took " + value)
+            Err(reason): expect(text.StartsWith(reason, "byte "))
+        }
+    }
+    var deep = octets.New()
+    deep.Resize(100000, 0x81)
+    match Parse(deep) {
+        Ok(document): panic("too deep")
+        Err(reason): expect(text.EndsWith(reason, "nest too deeply"))
+    }
+}
+
+test "a security key is read by its numbers" {
+    // An elliptic curve key as RFC 9053 writes it, with a value after it.
+    const data = hex(
+        "a4010220012158200102030405060708090a0b0c0d0e0f1011121314" +
+        "15161718191a1b1c1d1e1f202258202122232425262728292a2b2c2d" +
+        "2e2f303132333435363738393a3b3c3d3e3f40f5"
+    )
+    const document = ParseFirst(data) else reason {
+        panic(reason)
+    }
+    expect(document.Size() == data.Len() - 1)
+    const kind = document.FieldAt(document.Root(), 1) else {
+        panic("no kind")
+    }
+    const number = document.AsInteger(kind) else {
+        panic("no number")
+    }
+    expect(number == 2)
+    const place = document.FieldAt(document.Root(), -2) else {
+        panic("no place")
+    }
+    const bytes = document.AsBytes(place) else {
+        panic("no bytes")
+    }
+    expect(bytes.Len() == 32 && bytes.At(31) == 32)
+    expect(document.FieldAt(document.Root(), 9).IsNone())
+}
+
+test "a writer sorts keys and tells mistakes" {
+    var out = NewWriter()
+    out.StartMap()
+    out.Text("b")
+    out.StartList()
+    out.Tag(1)
+    out.Integer(-7)
+    out.Bool(true)
+    out.End()
+    out.Integer(10)
+    out.Null()
+    out.Text("a")
+    out.Bytes(octets.FromText("xy"))
+    out.End()
+    const written = out.Finish() else reason {
+        panic(reason)
+    }
+    expect(written.Hex() == "a30af66161427879616282c126f5")
+    const document = read(written.Hex())
+    const list = document.Field(document.Root(), "b") else {
+        panic("no list")
+    }
+    const first = document.Item(list, 0) else {
+        panic("no item")
+    }
+    const tag = document.Tag(first) else {
+        panic("no tag")
+    }
+    const inside = document.Content(first) else {
+        panic("no content")
+    }
+    const number = document.AsInteger(inside) else {
+        panic("no number")
+    }
+    expect(tag == 1 && number == -7 && document.AsUnsigned(inside).IsNone())
+    expect(mistake(fn(&out Writer) void {}) == "nothing is written")
+    expect(mistake(fn(&out Writer) void {
+        out.StartMap()
+        out.Null()
+        out.End()
+    }) == "a key has no value")
+    expect(mistake(fn(&out Writer) void {
+        out.StartMap()
+        out.Integer(1)
+        out.Null()
+        out.Integer(1)
+        out.Null()
+        out.End()
+    }) == "a key is there twice")
+    expect(mistake(fn(&out Writer) void {
+        out.StartList()
+    }) == "a list or map is not ended")
+    expect(mistake(fn(&out Writer) void {
+        out.Null()
+        out.Tag(1)
+    }) == "a tag has no value")
+}
+
+fn mistake(write fn(&Writer) void) String {
+    var out = NewWriter()
+    write(&out)
+    match out.Finish() {
+        Ok(written): "none"
+        Err(reason): text.Copy(reason)
+    }
+}

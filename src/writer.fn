@@ -1,0 +1,277 @@
+package cbor
+
+import octets
+import reals
+import vec
+
+// A key and a value of a map, as they are written.
+struct pair {
+    key octets.Octets
+    value octets.Octets
+}
+
+// A list or map that is being written.
+struct level {
+    map bool
+    // Holds the tags before it.
+    tags octets.Octets
+    body octets.Octets
+    count u64
+    pairs vec.Vec<pair>
+    key Option<octets.Octets>
+}
+
+// Writes CBOR value by value. Every value goes into the list or map that was
+// started last, and in a map keys and values take turns. The bytes are always
+// in the deterministic form of RFC 8949: numbers as short as they can be and
+// maps in the order of their keys. A mistake in the order of the calls is
+// told by `Finish`.
+struct Writer {
+    out octets.Octets
+    tags octets.Octets
+    open vec.Vec<level>
+    done bool
+    wrong String
+
+    fn fail(&self, reason String) void {
+        if self.wrong == "" {
+            self.wrong = reason + ""
+        }
+    }
+
+    // Puts a value that is written already where it belongs.
+    fn put(&self, value octets.Octets) void {
+        if self.open.IsEmpty() {
+            if self.done {
+                self.fail("there is more than one value")
+            }
+            self.out.Add(value)
+            self.done = true
+            return
+        }
+        const last = self.open.Len() - 1
+        discard self.open.Edit(last, fn(&level level) void capture(value) {
+            if !level.map {
+                level.body.Add(value)
+                level.count += 1
+                return
+            }
+            const waiting = replace level.key with .None
+            const key = waiting else {
+                level.key = .Some(value.Copy())
+                return
+            }
+            level.pairs.Push(pair { key = key value = value.Copy() })
+        })
+    }
+
+    // Writes a value whose head is all there is, or starts one.
+    fn head(&self, major u64, argument u64) octets.Octets {
+        var out = replace self.tags with octets.New()
+        pushHead(&out, major, argument)
+        out
+    }
+
+    // Puts a whole number.
+    fn Integer(&self, value i64) void {
+        if value >= 0 {
+            self.put(self.head(0, octets.Unsigned(value)))
+        } else {
+            self.put(self.head(1, octets.Unsigned(-(value + 1))))
+        }
+    }
+
+    // Puts a whole number that is not below zero.
+    fn Unsigned(&self, value u64) void {
+        self.put(self.head(0, value))
+    }
+
+    // Puts bytes.
+    fn Bytes(&self, value octets.Octets) void {
+        var out = self.head(2, u64.From(value.Len()))
+        out.Add(value)
+        self.put(out)
+    }
+
+    // Puts a text.
+    fn Text(&self, value String) void {
+        const held = octets.FromText(value)
+        var out = self.head(3, u64.From(held.Len()))
+        out.Add(held)
+        self.put(out)
+    }
+
+    // Puts a real number, in the shortest of the three forms that keeps its
+    // value.
+    fn Float(&self, value f64) void {
+        const bits = reals.Bits(value)
+        var out = replace self.tags with octets.New()
+        if (bits & highest(63)) > (highest(11) << 52) {
+            out.PushBig(0xF97E00, 3)
+            self.put(out)
+            return
+        }
+        match narrowed(bits, 5, 10) {
+            Some(half): {
+                out.Push(0xF9)
+                out.PushBig(half, 2)
+                self.put(out)
+                return
+            }
+            None: {}
+        }
+        match narrowed(bits, 8, 23) {
+            Some(single): {
+                out.Push(0xFA)
+                out.PushBig(single, 4)
+            }
+            None: {
+                out.Push(0xFB)
+                out.PushBig(bits, 8)
+            }
+        }
+        self.put(out)
+    }
+
+    // Puts a boolean.
+    fn Bool(&self, value bool) void {
+        self.put(self.head(7, 21 if value else 20))
+    }
+
+    // Puts a null.
+    fn Null(&self) void {
+        self.put(self.head(7, 22))
+    }
+
+    // Puts the value that stands for one that is not defined.
+    fn Undefined(&self) void {
+        self.put(self.head(7, 23))
+    }
+
+    // Puts one of the simple values that have no meaning here. Those from 20
+    // to 31 are not among them.
+    fn Simple(&self, value u64) void {
+        if value > 255 || (value > 19 && value < 32) {
+            self.fail("there is no such simple value")
+        }
+        self.put(self.head(7, value))
+    }
+
+    // Puts a tag before the next value, which it gives a meaning.
+    fn Tag(&self, number u64) void {
+        pushHead(&self.tags, 6, number)
+    }
+
+    // Puts a value that is CBOR already, as it is.
+    fn Raw(&self, value octets.Octets) void {
+        var out = replace self.tags with octets.New()
+        out.Add(value)
+        self.put(out)
+    }
+
+    fn start(&self, map bool) void {
+        const tags = replace self.tags with octets.New()
+        self.open.Push(level {
+            map = map
+            tags = tags
+            body = octets.New()
+            count = 0
+            pairs = vec.New<pair>()
+            key = .None
+        })
+    }
+
+    // Starts a list. What follows goes into it up to its `End`.
+    fn StartList(&self) void {
+        self.start(false)
+    }
+
+    // Starts a map. Its keys can be any values.
+    fn StartMap(&self) void {
+        self.start(true)
+    }
+
+    // Ends the list or map that was started last.
+    fn End(&self) void {
+        const last = self.open.Pop() else {
+            self.fail("nothing is open")
+            return
+        }
+        const level { map tags body count pairs key } = last
+        var out = tags
+        if !map {
+            pushHead(&out, 4, count)
+            out.Add(body)
+            self.put(out)
+            return
+        }
+        if key.IsSome() {
+            self.fail("a key has no value")
+        }
+        var sorted = pairs
+        sorted.Sort(byKey)
+        pushHead(&out, 5, u64.From(sorted.Len()))
+        var before = octets.New()
+        var twice = false
+        sorted.Each(
+            fn(index usize, pair pair) void capture(&out, &before, &twice) {
+                twice = twice || before.Equal(pair.key)
+                before = pair.key.Copy()
+                out.Add(pair.key)
+                out.Add(pair.value)
+            }
+        )
+        if twice {
+            self.fail("a key is there twice")
+        }
+        self.put(out)
+    }
+
+    // Returns the bytes. The error tells which call had no place.
+    fn Finish(&self) Result<octets.Octets, String> {
+        if !self.tags.IsEmpty() {
+            self.fail("a tag has no value")
+        }
+        if !self.open.IsEmpty() {
+            self.fail("a list or map is not ended")
+        }
+        if !self.done {
+            self.fail("nothing is written")
+        }
+        if self.wrong != "" return .Err(self.wrong + "")
+        const out = replace self.out with octets.New()
+        .Ok(out)
+    }
+}
+
+fn byKey(left pair, right pair) i32 {
+    left.key.Compare(right.key)
+}
+
+// Writes the first byte of a value and its argument, as short as it can be.
+fn pushHead(&out octets.Octets, major u64, argument u64) void {
+    const start = major * 32
+    if argument < 24 {
+        out.Push(start + argument)
+        return
+    }
+    var size usize = 1
+    var code u64 = 24
+    while size < 8 && argument >> (u64.From(size) * 8) != 0 {
+        size *= 2
+        code += 1
+    }
+    out.Push(start + code)
+    out.PushBig(argument, size)
+}
+
+// Makes a writer for one value.
+fn NewWriter() Writer {
+    Writer {
+        out = octets.New()
+        tags = octets.New()
+        open = vec.New<level>()
+        done = false
+        wrong = ""
+    }
+}

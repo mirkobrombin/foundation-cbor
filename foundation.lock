@@ -1,0 +1,9 @@
+format foundation.lock/v1
+root cbor 0.1.0
+target linux
+package octets 0.1.0 sha256:4851a5903275b44a223ebe372a43879dd09cd0cb9282066400b8d2501e4a5773 registry foundation
+package reals 0.1.5 sha256:d3367b4b3f477dd2f021b2acf5dca46ae6a6b8dfa79ae07d300cbed926de5551 registry foundation
+package vec 0.1.1 sha256:807efa5e5ae85ba623be9be18ddd394d797cafe400a2fd752afbc3e5842d3bbb registry foundation
+edge cbor octets
+edge cbor reals
+edge cbor vec

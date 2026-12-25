@@ -1,0 +1,61 @@
+package cbor
+
+// Returns the bits of a 64-bit number with the value of a narrower one, which
+// has `exponent` bits for its exponent and `fraction` for its fraction.
+fn widened(bits u64, exponent u64, fraction u64) u64 {
+    const top = highest(exponent)
+    const sign = ((bits >> (exponent + fraction)) & 1) << 63
+    const power = (bits >> fraction) & top
+    const rest = bits & highest(fraction)
+    if power == top {
+        return sign | (highest(11) << 52) | (rest << (52 - fraction))
+    }
+    if power == 0 && rest == 0 return sign
+    const middle = top >> 1
+    if power > 0 {
+        return sign | ((power + 1023 - middle) << 52) |
+            (rest << (52 - fraction))
+    }
+    // A number without its leading one gets it here.
+    var shifted = rest
+    var steps u64 = 0
+    while shifted >> fraction == 0 {
+        shifted = shifted << 1
+        steps += 1
+    }
+    const one u64 = 1024
+    sign | ((one - middle - steps) << 52) |
+        ((shifted & highest(fraction)) << (52 - fraction))
+}
+
+// Returns the bits of the narrower number with the same value, or nothing
+// when there is none.
+fn narrowed(bits u64, exponent u64, fraction u64) Option<u64> {
+    const sign = (bits >> 63) << (exponent + fraction)
+    const power = (bits >> 52) & 0x7FF
+    const rest = bits & highest(52)
+    const middle = highest(exponent) >> 1
+    var out u64 = 0
+    if power == 0x7FF {
+        out = (highest(exponent) << fraction) | (rest >> (52 - fraction))
+    }
+    if power + middle > 1023 && power <= middle + 1023 {
+        out = ((power + middle - 1023) << fraction) | (rest >> (52 - fraction))
+    }
+    if power > 0 && power + middle <= 1023 {
+        // The leading one moves into the fraction.
+        const place u64 = 1076
+        const steps = place - middle - power - fraction
+        if steps > 52 return .None
+        out = (rest | (highest(52) + 1)) >> steps
+    }
+    out = out | sign
+    if widened(out, exponent, fraction) == bits return .Some(out)
+    .None
+}
+
+// Returns the number that has this many bits, all of them one.
+fn highest(bits u64) u64 {
+    const one u64 = 1
+    (one << bits) - 1
+}

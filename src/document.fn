@@ -1,0 +1,353 @@
+package cbor
+
+import octets
+import reals
+import std.format
+import vec
+
+// Tells what a value is.
+enum Kind {
+    // A whole number.
+    Integer
+    // Bytes.
+    Bytes
+    // A text.
+    Text
+    // A list of values.
+    List
+    // A map of keys to values.
+    Map
+    // A value with a tag that gives it a meaning.
+    Tag
+    // A real number.
+    Float
+    // True or false.
+    Bool
+    // Nothing.
+    Null
+    // A value that is not defined.
+    Undefined
+    // A simple value without a meaning here.
+    Simple
+}
+
+// Names a value of a document.
+struct Node {
+    index usize
+}
+
+struct item {
+    kind Kind
+    // Holds where the value starts and ends.
+    start usize
+    end usize
+    // Holds the argument of the head, or the bits of a real number.
+    number u64
+    negative bool
+    // Holds the values inside, or where the parts of bytes or a text start
+    // and end.
+    inner vec.Words
+}
+
+// A CBOR value that was read, with the bytes it was read from.
+struct Document {
+    data octets.Octets
+    items vec.Vec<item>
+    names vec.Map<usize>
+
+    // Returns the outermost value.
+    fn Root(self) Node {
+        Node { index = 0 }
+    }
+
+    // Counts the bytes of the value.
+    fn Size(self) usize {
+        var out usize = 0
+        self.read(self.Root(), fn(item item) void capture(&out) {
+            out = item.end - item.start
+        })
+        out
+    }
+
+    fn read(self, node Node, visit fn(item) void) void {
+        discard self.items.Visit(node.index, visit)
+    }
+
+    // Tells what a value is.
+    fn Kind(self, node Node) Kind {
+        var out Kind = .Null
+        self.read(node, fn(item item) void capture(&out) {
+            out = item.kind
+        })
+        out
+    }
+
+    fn inner(self, node Node, at usize) usize {
+        var out usize = 0
+        self.read(node, fn(item item) void capture(at, &out) {
+            out = usize.From(item.inner.At(at))
+        })
+        out
+    }
+
+    fn number(self, node Node) u64 {
+        var out u64 = 0
+        self.read(node, fn(item item) void capture(&out) {
+            out = item.number
+        })
+        out
+    }
+
+    // Counts the values of a list or a map.
+    fn Len(self, node Node) usize {
+        var out usize = 0
+        self.read(node, fn(item item) void capture(&out) {
+            if item.kind == .List {
+                out = item.inner.Len()
+            }
+            if item.kind == .Map {
+                out = item.inner.Len() / 2
+            }
+        })
+        out
+    }
+
+    // Finds a value of a list by its place, counted from zero.
+    fn Item(self, list Node, place usize) Option<Node> {
+        if self.Kind(list) != .List || place >= self.Len(list) return .None
+        .Some(Node { index = self.inner(list, place) })
+    }
+
+    // Finds the value of a map under a text.
+    fn Field(self, map Node, key String) Option<Node> {
+        self.named(map, "t" + key)
+    }
+
+    // Finds the value of a map under a whole number, as security keys use
+    // them.
+    fn FieldAt(self, map Node, key i64) Option<Node> {
+        self.named(map, "i" + format.I64(key))
+    }
+
+    fn named(self, map Node, key String) Option<Node> {
+        const found = self.names.At(nameOf(map.index, key), same) else {
+            return .None
+        }
+        .Some(Node { index = found })
+    }
+
+    // Visits the values of a list.
+    fn Each(self, list Node, visit fn(Node) void) void {
+        if self.Kind(list) != .List return
+        const count = self.Len(list)
+        var at usize = 0
+        while at < count {
+            visit(Node { index = self.inner(list, at) })
+            at += 1
+        }
+    }
+
+    // Visits the keys and values of a map in the order they are written.
+    fn EachField(self, map Node, visit fn(Node, Node) void) void {
+        if self.Kind(map) != .Map return
+        const count = self.Len(map)
+        var at usize = 0
+        while at < count {
+            const key = Node { index = self.inner(map, at * 2) }
+            visit(key, Node { index = self.inner(map, at * 2 + 1) })
+            at += 1
+        }
+    }
+
+    // Returns the number of a tag.
+    fn Tag(self, node Node) Option<u64> {
+        if self.Kind(node) != .Tag return .None
+        .Some(self.number(node))
+    }
+
+    // Returns the value that a tag stands before.
+    fn Content(self, node Node) Option<Node> {
+        if self.Kind(node) != .Tag return .None
+        .Some(Node { index = self.inner(node, 0) })
+    }
+
+    // Returns the bytes a value is written with.
+    fn Raw(self, node Node) octets.Octets {
+        var start usize = 0
+        var end usize = 0
+        self.read(node, fn(item item) void capture(&start, &end) {
+            start = item.start
+            end = item.end
+        })
+        self.data.Part(start, end)
+    }
+
+    // Returns the whole number a value is, or nothing when it is another kind
+    // or outside 64 bits with a sign.
+    fn AsInteger(self, node Node) Option<i64> {
+        if self.Kind(node) != .Integer return .None
+        const number = self.number(node)
+        if number > 0x7FFFFFFFFFFFFFFF return .None
+        const value = octets.Signed(number)
+        if self.negative(node) return .Some(-value - 1)
+        .Some(value)
+    }
+
+    fn negative(self, node Node) bool {
+        var out = false
+        self.read(node, fn(item item) void capture(&out) {
+            out = item.negative
+        })
+        out
+    }
+
+    // Returns the whole number a value is, or nothing when it is another kind
+    // or below zero.
+    fn AsUnsigned(self, node Node) Option<u64> {
+        if self.Kind(node) != .Integer || self.negative(node) return .None
+        .Some(self.number(node))
+    }
+
+    // Returns the real number a value is.
+    fn AsFloat(self, node Node) Option<f64> {
+        if self.Kind(node) != .Float return .None
+        .Some(reals.FromBits(self.number(node)))
+    }
+
+    // Returns the boolean a value is.
+    fn AsBool(self, node Node) Option<bool> {
+        if self.Kind(node) != .Bool return .None
+        .Some(self.number(node) == 21)
+    }
+
+    // Returns the number of a simple value without a meaning here.
+    fn AsSimple(self, node Node) Option<u64> {
+        if self.Kind(node) != .Simple return .None
+        .Some(self.number(node))
+    }
+
+    // Returns the bytes a value holds.
+    fn AsBytes(self, node Node) Option<octets.Octets> {
+        if self.Kind(node) != .Bytes return .None
+        .Some(self.joined(node))
+    }
+
+    // Returns the text a value holds.
+    fn AsText(self, node Node) Option<String> {
+        if self.Kind(node) != .Text return .None
+        self.joined(node).Text()
+    }
+
+    fn joined(self, node Node) octets.Octets {
+        var out = octets.New()
+        self.read(node, fn(item item) void capture(self, &out) {
+            var at usize = 0
+            while at < item.inner.Len() {
+                out.AddPart(
+                    self.data,
+                    usize.From(item.inner.At(at)),
+                    usize.From(item.inner.At(at + 1))
+                )
+                at += 2
+            }
+        })
+        out
+    }
+
+    // Returns the value in the deterministic form of RFC 8949, for signatures
+    // and comparisons.
+    fn Canonical(self) octets.Octets {
+        var into = NewWriter()
+        self.copy(self.Root(), &into)
+        const out = into.Finish() else {
+            return octets.New()
+        }
+        out
+    }
+
+    // Writes a value into a writer.
+    fn Copy(self, node Node, &into Writer) void {
+        self.copy(node, &into)
+    }
+
+    fn copy(self, node Node, &into Writer) void {
+        const number = self.number(node)
+        match self.Kind(node) {
+            Integer: {
+                const negative = self.negative(node)
+                into.put(into.head(1 if negative else 0, number))
+            }
+            Bytes: into.Bytes(self.joined(node))
+            Text: {
+                const held = self.joined(node)
+                var out = into.head(3, u64.From(held.Len()))
+                out.Add(held)
+                into.put(out)
+            }
+            List: self.copyList(node, &into)
+            Map: self.copyMap(node, &into)
+            Tag: {
+                into.Tag(number)
+                self.copy(Node { index = self.inner(node, 0) }, &into)
+            }
+            Float: into.Float(reals.FromBits(number))
+            _: into.put(into.head(7, number))
+        }
+    }
+
+    fn copyList(self, node Node, &into Writer) void {
+        into.StartList()
+        self.Each(node, fn(inner Node) void capture(self, &into) {
+            self.copy(inner, &into)
+        })
+        into.End()
+    }
+
+    fn copyMap(self, node Node, &into Writer) void {
+        into.StartMap()
+        self.EachField(
+            node,
+            fn(key Node, value Node) void capture(self, &into) {
+                self.copy(key, &into)
+                self.copy(value, &into)
+            }
+        )
+        into.End()
+    }
+
+    // Returns a name for a key. Keys that mean the same have the same.
+    fn keyName(self, node Node) String {
+        match self.Kind(node) {
+            Text: {
+                const value = self.AsText(node) else {
+                    return ""
+                }
+                "t" + value
+            }
+            Integer: {
+                const value = self.AsInteger(node) else {
+                    const negative = self.negative(node)
+                    const sign = "-" if negative else "+"
+                    return "i" + sign + format.U64(self.number(node))
+                }
+                "i" + format.I64(value)
+            }
+            _: {
+                var out = NewWriter()
+                self.copy(node, &out)
+                const written = out.Finish() else {
+                    return ""
+                }
+                "r" + written.Hex()
+            }
+        }
+    }
+}
+
+fn same(value usize) usize {
+    value
+}
+
+fn nameOf(map usize, key String) String {
+    format.Usize(map) + "." + key
+}
