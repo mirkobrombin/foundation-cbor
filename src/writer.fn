@@ -106,12 +106,12 @@ struct Writer {
     fn Float(&self, value f64) void {
         const bits = reals.Bits(value)
         var out = replace self.tags with octets.New()
-        if (bits & highest(63)) > (highest(11) << 52) {
+        if (bits & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000 {
             out.PushBig(0xF97E00, 3)
             self.put(out)
             return
         }
-        match narrowed(bits, 5, 10) {
+        match octets.Narrowed(bits, 5, 10) {
             Some(half): {
                 out.Push(0xF9)
                 out.PushBig(half, 2)
@@ -120,7 +120,7 @@ struct Writer {
             }
             None: {}
         }
-        match narrowed(bits, 8, 23) {
+        match octets.Narrowed(bits, 8, 23) {
             Some(single): {
                 out.Push(0xFA)
                 out.PushBig(single, 4)

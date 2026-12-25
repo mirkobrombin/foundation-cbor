@@ -149,10 +149,10 @@ struct reader {
     fn simple(&self, head head, start usize) usize {
         const number = head.argument
         if head.low == 25 {
-            return self.add(.Float, start, widened(number, 5, 10))
+            return self.add(.Float, start, octets.Widened(number, 5, 10))
         }
         if head.low == 26 {
-            return self.add(.Float, start, widened(number, 8, 23))
+            return self.add(.Float, start, octets.Widened(number, 8, 23))
         }
         if head.low == 27 return self.add(.Float, start, number)
         if head.low == 24 && number < 32 {

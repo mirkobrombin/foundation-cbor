@@ -1,10 +1,10 @@
 format foundation.package/v1
 name cbor
-version 0.1.0
+version 0.1.1
 language 2
 fcs strict
 source src
 test_source tests
-dependency octets ^0.1.0 registry foundation
+dependency octets ^0.1.1 registry foundation
 dependency reals ^0.1.5 registry foundation
 dependency vec ^0.1.1 registry foundation
